@@ -1,0 +1,5 @@
+# Supabase Edge Functions configuration
+
+[functions.davi-chat]
+entrypoint = "./functions/davi-chat/index.ts"
+verify_jwt = false

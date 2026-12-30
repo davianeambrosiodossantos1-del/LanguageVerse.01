@@ -96,7 +96,7 @@ export function buildDaviReply(params: {
   if (!language) return 'Ainda não sei qual idioma você está aprendendo. Pode me contar na tela inicial? Aí consigo te ajudar de verdade!';
   if (!quizTopic) {
     const fallbacks = [
-      `Boa pergunta, ${displayName}! Por enquanto eu domino estes assuntos em ${labelForLanguage(language === 'en' ? 'English' : language === 'fr' ? 'Français' : 'Português')}: saudações, números, família, comidas e verbos do dia a dia. Pergunte sobre um deles!`,
+      `Boa pergunta, ${displayName}! Por enquanto eu domino estes assuntos em ${labelForLanguage(language)}: saudações, números, família, comidas e verbos do dia a dia. Pergunte sobre um deles!`,
       `Adoro sua curiosidade, ${displayName}! Hoje consigo te ensinar sobre saudações, números, família, comidas e verbos do dia a dia. Qual te interessa?`,
     ];
     return fallbacks[Math.floor(Math.random() * fallbacks.length)];
@@ -137,6 +137,8 @@ export function advanceQuiz(quiz: QuizCard): QuizCard {
   return { ...quiz, selected: null, answered: false };
 }
 
+export type { Difficulty } from '@/lib/daviKnowledge';
+
 function delayForDifficulty(difficulty: Difficulty): number {
   if (difficulty === 'hard') return 1;
   if (difficulty === 'ok') return 3;
@@ -173,10 +175,11 @@ export async function saveQuizResultAndProgress(params: {
 
 export async function decrementDueCounters(userId: string): Promise<void> {
   if (!supabase) return;
+  const client = supabase;
   const progress = await loadTopicProgress(userId);
   const updates = [...progress.values()]
     .filter((row) => row.quizzes_until_due > 0)
-    .map((row) => supabase.from('topic_progress').update({ quizzes_until_due: row.quizzes_until_due - 1 }).eq('user_id', userId).eq('topic_id', row.topic_id));
+    .map((row) => client.from('topic_progress').update({ quizzes_until_due: row.quizzes_until_due - 1 }).eq('user_id', userId).eq('topic_id', row.topic_id));
   await Promise.all(updates);
 }
 

@@ -3,8 +3,11 @@ import { ArrowLeft, ArrowRight, BookOpen, Download, FileText, Sparkles } from 'l
 import daviImage from '@/assets/davi-neutra.jpg';
 import { supabase } from '@/lib/supabase';
 import { labelForLanguage, type Profile } from '@/lib/types';
+import { getTopics, type Difficulty, type LanguageName, type TopicId } from '@/lib/daviKnowledge';
+import { decrementDueCounters, loadTopicProgress, pickQuizTopic, saveQuizResultAndProgress, startQuiz, type QuizCard, type TopicProgressRow } from '@/lib/daviEngine';
+import TopicQuiz from '@/components/TopicQuiz';
 
-type LessonRow = { id: string; title: string; pdf_path: string; created_at: string; languages: { name: string } | null };
+type LessonRow = { id: string; title: string; pdf_path: string; created_at: string; languages: { name: string } };
 type ViewerState = { lesson: LessonRow; stage: 'reading' | 'ready'; pdfUrl: string | null };
 
 const READING_MS = 3200;
@@ -14,7 +17,12 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
   const [viewer, setViewer] = useState<ViewerState | null>(null);
+  const [quiz, setQuiz] = useState<QuizCard | null>(null);
+  const [quizFeedback, setQuizFeedback] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
+
+  const language = labelForLanguage(profile.learning_language) as LanguageName | null;
+  const availableTopics = language ? getTopics(language).map((topic) => topic.id) : [];
 
   const loadLessons = useCallback(async () => {
     if (!supabase) { setIsLoading(false); return; }
@@ -25,7 +33,7 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
       .eq('languages.name', profile.learning_language)
       .order('created_at', { ascending: false });
     if (error) setLoadError(true);
-    else setLessons((data ?? []) as LessonRow[]);
+    else setLessons((data ?? []) as unknown as LessonRow[]);
     setIsLoading(false);
   }, [profile.learning_language]);
 
@@ -36,6 +44,8 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
 
   const openLesson = async (lesson: LessonRow) => {
     if (timerRef.current) window.clearTimeout(timerRef.current);
+    setQuiz(null);
+    setQuizFeedback(null);
     setViewer({ lesson, stage: 'reading', pdfUrl: null });
     if (supabase) {
       const { data } = await supabase.storage.from('lesson-pdfs').createSignedUrl(lesson.pdf_path, 3600);
@@ -53,13 +63,40 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
     setViewer(null);
   };
 
+  const launchQuiz = async () => {
+    if (!language || availableTopics.length === 0) return;
+    const progress: Map<TopicId, TopicProgressRow> = await loadTopicProgress(profile.id);
+    const topic = pickQuizTopic(null, progress, availableTopics, null, 0);
+    if (topic) {
+      setQuizFeedback(null);
+      setQuiz(startQuiz(topic, language));
+    } else {
+      setQuizFeedback('Tudo revisado por enquanto! A Davi te chama quando for hora de praticar de novo.');
+    }
+  };
+
+  const finishQuiz = async (rating: Difficulty) => {
+    if (!quiz) return;
+    await saveQuizResultAndProgress({ userId: profile.id, quiz, rating });
+    const feedback: Record<Difficulty, string> = {
+      hard: 'Esse tema ainda merece atenção: vou trazer ele de novo em breve até você dominar.',
+      ok: 'No ponto! Vou revisar esse tema de vez em quando para você não esquecer.',
+      easy: 'Mandou bem! Vou deixar esse tema descansar e trazer novidades.',
+    };
+    setQuizFeedback(`Você acertou ${quiz.correctCount} de ${quiz.questions.length}. ${feedback[rating]}`);
+    setQuiz(null);
+    void decrementDueCounters(profile.id);
+  };
+
+  const quizIndex = 2;
+
   return (
     <div className="lessons-page">
       <section className="lessons-heading">
         <div>
           <div className="eyebrow"><span className="online-dot" /> Biblioteca da Davi</div>
-          <h1>Aulas de <em>{labelForLanguage(profile.learning_language)}.</em></h1>
-          <p>Antes de cada aula, a Davi lê o conteúdo para te preparar. Depois é só estudar.</p>
+          <h1>Aulas de <em>{language ? labelForLanguage(language) : ''}.</em></h1>
+          <p>Antes de cada aula, a Davi lê o conteúdo para te preparar. Entre as aulas, ela prepara quizzes para você fixar o que estudou.</p>
         </div>
         <div className="language-chip"><BookOpen size={15} /> {lessons.length} {lessons.length === 1 ? 'aula disponível' : 'aulas disponíveis'}</div>
       </section>
@@ -105,26 +142,43 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
             )}
           </div>
         </section>
+      ) : quiz ? (
+        <TopicQuiz quiz={quiz} onChange={setQuiz} onFinish={(rating) => void finishQuiz(rating)} />
       ) : (
-        <section className="lesson-grid">
-          {isLoading && <div className="lessons-note">Carregando suas aulas...</div>}
-          {!isLoading && loadError && <div className="lessons-note error">Não foi possível carregar as aulas agora. Tente novamente.</div>}
-          {!isLoading && !loadError && lessons.length === 0 && (
-            <div className="lesson-empty">
-              <FileText size={23} />
-              <p>Nenhuma aula publicada ainda para este idioma.</p>
-              <small>Assim que uma aula nova for preparada, ela aparece aqui.</small>
-            </div>
-          )}
-          {!isLoading && !loadError && lessons.map((lesson) => (
-            <article className="lesson-card" key={lesson.id}>
-              <div className="lesson-card-icon"><FileText size={19} /></div>
-              <h3>{lesson.title}</h3>
-              <small>Adicionada em {new Date(lesson.created_at).toLocaleDateString('pt-BR')}</small>
-              <button className="study-button" onClick={() => void openLesson(lesson)}>Estudar com a Davi <ArrowRight size={15} /></button>
-            </article>
-          ))}
-        </section>
+        <>
+          {quizFeedback && <div className="quiz-feedback"><Sparkles size={14} /> {quizFeedback}</div>}
+          <section className="lesson-grid">
+            {isLoading && <div className="lessons-note">Carregando suas aulas...</div>}
+            {!isLoading && loadError && <div className="lessons-note error">Não foi possível carregar as aulas agora. Tente novamente.</div>}
+            {!isLoading && !loadError && lessons.length === 0 && (
+              <div className="lesson-empty">
+                <FileText size={23} />
+                <p>Nenhuma aula publicada ainda para este idioma.</p>
+                <small>Assim que uma aula nova for preparada, ela aparece aqui.</small>
+              </div>
+            )}
+            {!isLoading && !loadError && lessons.map((lesson, index) => (
+              <article className="lesson-card" key={lesson.id}>
+                <div className="lesson-card-icon"><FileText size={19} /></div>
+                <h3>{lesson.title}</h3>
+                <small>Adicionada em {new Date(lesson.created_at).toLocaleDateString('pt-BR')}</small>
+                <button className="study-button" onClick={() => void openLesson(lesson)}>Estudar com a Davi <ArrowRight size={15} /></button>
+                {index + 1 === quizIndex && !quiz && lessons.length > quizIndex && (
+                  <button className="quiz-slot" onClick={() => void launchQuiz()}>
+                    <Sparkles size={15} /> Quiz da Davi
+                    <small>Pratique o que você estudou</small>
+                  </button>
+                )}
+              </article>
+            ))}
+            {!isLoading && !loadError && lessons.length > 0 && lessons.length <= quizIndex && (
+              <button className="quiz-slot" onClick={() => void launchQuiz()}>
+                <Sparkles size={15} /> Quiz da Davi
+                <small>Pratique o que você estudou</small>
+              </button>
+            )}
+          </section>
+        </>
       )}
     </div>
   );

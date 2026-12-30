@@ -12,7 +12,7 @@ import {
   completeLesson, loadCompletedLessonIds,
   type LessonRow,
 } from '@/lib/lessonProgress';
-import { loadOpenDoubtQuizzes, resolveDoubtQuiz, type StoredDoubtQuiz } from '@/lib/doubtQuizzes';
+import { loadReadyDoubtQuizzes as loadReadyFromVault, resolveDoubtQuiz, releaseDoubtQuiz, nextDailySlot, type StoredDoubtQuiz } from '@/lib/doubtQuizzes';
 import TopicQuiz from '@/components/TopicQuiz';
 
 type ViewerState = { lesson: LessonRow; stage: 'reading' | 'ready'; pdfUrl: string | null };
@@ -46,7 +46,21 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
     if (error) { setLoadError(true); setIsLoading(false); return; }
     setLessons((data ?? []) as unknown as LessonRow[]);
     setCompletedIds(await loadCompletedLessonIds(profile.id));
-    setDoubtQuizzes(await loadOpenDoubtQuizzes(profile.id));
+    // Vault release: at most one quiz per day leaves the vault.
+    const ready = await loadReadyFromVault(profile.id);
+    if (ready.length > 0) {
+      const slot = await nextDailySlot(profile.id);
+      const due = ready[0];
+      const canRelease = slot.getTime() <= Date.now();
+      if (canRelease) {
+        await releaseDoubtQuiz(due.id, slot);
+        setDoubtQuizzes([due]);
+      } else {
+        setDoubtQuizzes([]);
+      }
+    } else {
+      setDoubtQuizzes([]);
+    }
     setIsLoading(false);
   }, [profile.id, profile.learning_language]);
 
@@ -119,7 +133,7 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
     setQuizFeedback(`Você acertou ${quiz.correctCount} de ${quiz.questions.length}. ${feedback[rating]}`);
     setQuiz(null);
     if (activeDoubtQuiz) {
-      await resolveDoubtQuiz(activeDoubtQuiz.id);
+      await resolveDoubtQuiz(activeDoubtQuiz.id, rating);
       setActiveDoubtQuiz(null);
     }
     void decrementDueCounters(profile.id);

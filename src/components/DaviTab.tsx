@@ -5,7 +5,7 @@ import { supabase } from '@/lib/supabase';
 import { labelForLanguage, type Profile } from '@/lib/types';
 import { askDavi, type ChatTurn } from '@/lib/daviAi';
 import { loadChatHistory, saveChatMessage, toChatMessages, type ChatMessage } from '@/lib/daviEngine';
-import { saveDoubtQuiz } from '@/lib/doubtQuizzes';
+import { findOpenQuizByTopic, saveDoubtQuiz, scheduleFirstRelease, nextDailySlot } from '@/lib/doubtQuizzes';
 
 export default function DaviTab({ profile }: { profile: Profile }) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -55,13 +55,21 @@ export default function DaviTab({ profile }: { profile: Profile }) {
         displayName: profile.display_name,
         targetLanguage: language,
         nativeLanguage: labelForLanguage(profile.native_language) || 'português',
+        generateQuiz: true,
+        doubt: text,
       });
       reply = result.reply ?? 'Tive um probleminha para responder agora. Pode tentar de novo em instantes?';
 
       if (result.quiz) {
-        const saved = await saveDoubtQuiz(profile.id, result.quiz);
-        if (saved) {
-          reply += `\n\nCriei um quiz sobre a sua dúvida para você fixar o conteúdo. Ele vai aparecer entre as aulas — resolva quando quiser revisar!`;
+        const topicKey = result.quiz.topicTitle.trim().toLowerCase();
+        const openQuiz = await findOpenQuizByTopic(profile.id, topicKey);
+        if (openQuiz) {
+          reply += `\n\nVi que você já tem um quiz guardado sobre esse mesmo tema. Ele vai aparecer entre as aulas na hora certa — assim você reforça a dúvida sem pressa.`;
+        } else {
+          const saved = await saveDoubtQuiz(profile.id, { doubt: result.quiz.doubt, topicTitle: result.quiz.topicTitle, topicKey, questions: result.quiz.questions }, scheduleFirstRelease());
+          if (saved) {
+            reply += `\n\nGuardei um quiz sobre a sua dúvida no cofre de revisões. Ele vai aparecer entre as aulas em alguns dias, no momento certo para você fixar o conteúdo.`;
+          }
         }
       }
     } catch {

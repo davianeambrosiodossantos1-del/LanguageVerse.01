@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, BookOpen, Download, FileText, Sparkles } from 'lucide-react';
+import { ArrowLeft, ArrowRight, BookOpen, Download, FileText, Lock, Sparkles } from 'lucide-react';
 import daviImage from '@/assets/davi-neutra.jpg';
 import { supabase } from '@/lib/supabase';
 import { labelForLanguage, type Profile } from '@/lib/types';
 import { getTopics, type Difficulty, type LanguageName, type TopicId } from '@/lib/daviKnowledge';
-import { decrementDueCounters, loadTopicProgress, pickQuizTopic, saveQuizResultAndProgress, startQuiz, type QuizCard, type TopicProgressRow } from '@/lib/daviEngine';
+import {
+  decrementDueCounters, loadTopicProgress, saveQuizResultAndProgress, startQuiz,
+  type QuizCard, type TopicProgressRow,
+} from '@/lib/daviEngine';
+import {
+  completeLesson, createPendingQuiz, loadCompletedLessonIds, loadPendingQuiz, resolvePendingQuiz,
+  type LessonRow, type PendingQuizRow,
+} from '@/lib/lessonProgress';
 import TopicQuiz from '@/components/TopicQuiz';
 
-type LessonRow = { id: string; title: string; pdf_path: string; created_at: string; languages: { name: string } };
 type ViewerState = { lesson: LessonRow; stage: 'reading' | 'ready'; pdfUrl: string | null };
 
 const READING_MS = 3200;
+const QUIZ_CHANCE = 0.6;
 
 export default function LessonsTab({ profile }: { profile: Profile }) {
   const [lessons, setLessons] = useState<LessonRow[]>([]);
@@ -18,29 +25,52 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
   const [loadError, setLoadError] = useState(false);
   const [viewer, setViewer] = useState<ViewerState | null>(null);
   const [quiz, setQuiz] = useState<QuizCard | null>(null);
+  const [activePendingQuiz, setActivePendingQuiz] = useState<PendingQuizRow | null>(null);
+  const [completedIds, setCompletedIds] = useState<Set<string>>(new Set());
+  const [pendingQuiz, setPendingQuiz] = useState<PendingQuizRow | null>(null);
   const [quizFeedback, setQuizFeedback] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
 
   const language = labelForLanguage(profile.learning_language) as LanguageName | null;
   const availableTopics = language ? getTopics(language).map((topic) => topic.id) : [];
 
-  const loadLessons = useCallback(async () => {
+  const refreshState = useCallback(async () => {
     if (!supabase) { setIsLoading(false); return; }
     const { data, error } = await supabase
       .from('lessons')
       .select('id, title, pdf_path, created_at, languages!inner(name)')
       .eq('published', true)
       .eq('languages.name', profile.learning_language)
-      .order('created_at', { ascending: false });
-    if (error) setLoadError(true);
-    else setLessons((data ?? []) as unknown as LessonRow[]);
+      .order('created_at', { ascending: true });
+    if (error) { setLoadError(true); setIsLoading(false); return; }
+    setLessons((data ?? []) as unknown as LessonRow[]);
+    setCompletedIds(await loadCompletedLessonIds(profile.id));
+    setPendingQuiz(await loadPendingQuiz(profile.id));
     setIsLoading(false);
-  }, [profile.learning_language]);
+  }, [profile.id, profile.learning_language]);
 
   useEffect(() => {
-    void loadLessons();
+    void refreshState();
     return () => { if (timerRef.current) window.clearTimeout(timerRef.current); };
-  }, [loadLessons]);
+  }, [refreshState]);
+
+  const nextLessonIndex = lessons.findIndex((lesson) => !completedIds.has(lesson.id));
+  const firstUnfinished = nextLessonIndex === -1 ? lessons.length : nextLessonIndex;
+
+  const isLessonLocked = (index: number) => {
+    if (pendingQuiz) return true;
+    return index > firstUnfinished;
+  };
+
+  const pickRandomTopic = async (): Promise<TopicId | null> => {
+    if (!language || availableTopics.length === 0) return null;
+    const progress: Map<TopicId, TopicProgressRow> = await loadTopicProgress(profile.id);
+    const dueHard = availableTopics.filter((id) => progress.get(id)?.difficulty === 'hard');
+    const dueOk = availableTopics.filter((id) => (progress.get(id)?.quizzes_until_due ?? 0) <= 0);
+    const pool = dueHard.length > 0 ? dueHard : dueOk.length > 0 ? dueOk : availableTopics.filter((id) => progress.get(id)?.difficulty === 'easy');
+    if (pool.length === 0) return null;
+    return pool[Math.floor(Math.random() * pool.length)];
+  };
 
   const openLesson = async (lesson: LessonRow) => {
     if (timerRef.current) window.clearTimeout(timerRef.current);
@@ -58,21 +88,37 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
     }, READING_MS);
   };
 
-  const closeLesson = () => {
+  const closeLesson = async () => {
     if (timerRef.current) window.clearTimeout(timerRef.current);
+    const finished = viewer;
     setViewer(null);
+    if (!finished) return;
+    const alreadyDone = completedIds.has(finished.lesson.id);
+    if (!alreadyDone) {
+      await completeLesson(profile.id, finished.lesson.id);
+      setCompletedIds((current) => new Set(current).add(finished.lesson.id));
+      if (!pendingQuiz && Math.random() < QUIZ_CHANCE) {
+        const topic = await pickRandomTopic();
+        if (topic) {
+          await createPendingQuiz(profile.id, topic, finished.lesson.id);
+          const created = await loadPendingQuiz(profile.id);
+          if (created) {
+            setPendingQuiz(created);
+            setActivePendingQuiz(created);
+            if (language) setQuiz(startQuiz(created.topic_id as TopicId, language));
+            return;
+          }
+        }
+      }
+    }
+    await refreshState();
   };
 
-  const launchQuiz = async () => {
-    if (!language || availableTopics.length === 0) return;
-    const progress: Map<TopicId, TopicProgressRow> = await loadTopicProgress(profile.id);
-    const topic = pickQuizTopic(null, progress, availableTopics, null, 0);
-    if (topic) {
-      setQuizFeedback(null);
-      setQuiz(startQuiz(topic, language));
-    } else {
-      setQuizFeedback('Tudo revisado por enquanto! A Davi te chama quando for hora de praticar de novo.');
-    }
+  const openPendingQuiz = async (row: PendingQuizRow) => {
+    if (!language) return;
+    setActivePendingQuiz(row);
+    setQuizFeedback(null);
+    setQuiz(startQuiz(row.topic_id as TopicId, language));
   };
 
   const finishQuiz = async (rating: Difficulty) => {
@@ -85,29 +131,33 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
     };
     setQuizFeedback(`Você acertou ${quiz.correctCount} de ${quiz.questions.length}. ${feedback[rating]}`);
     setQuiz(null);
+    if (activePendingQuiz) {
+      await resolvePendingQuiz(activePendingQuiz.id);
+      setActivePendingQuiz(null);
+    }
     void decrementDueCounters(profile.id);
+    await refreshState();
   };
 
-  const quizIndex = 2;
-
+  const activeLesson = viewer?.lesson;
   return (
     <div className="lessons-page">
       <section className="lessons-heading">
         <div>
           <div className="eyebrow"><span className="online-dot" /> Biblioteca da Davi</div>
           <h1>Aulas de <em>{language ? labelForLanguage(language) : ''}.</em></h1>
-          <p>Antes de cada aula, a Davi lê o conteúdo para te preparar. Entre as aulas, ela prepara quizzes para você fixar o que estudou.</p>
+          <p>Estude na ordem, sem pressa. A Davi lê cada aula com você e, de vez em quando, solta um quiz antes da próxima.</p>
         </div>
-        <div className="language-chip"><BookOpen size={15} /> {lessons.length} {lessons.length === 1 ? 'aula disponível' : 'aulas disponíveis'}</div>
+        <div className="language-chip"><BookOpen size={15} /> {completedIds.size}/{lessons.length} {lessons.length === 1 ? 'aula concluída' : 'aulas concluídas'}</div>
       </section>
 
       {viewer ? (
         <section className="lesson-viewer">
           <div className="viewer-header">
-            <button className="viewer-back" onClick={closeLesson} aria-label="Voltar para a lista de aulas"><ArrowLeft size={17} /></button>
+            <button className="viewer-back" onClick={() => void closeLesson()} aria-label="Concluir aula e voltar"><ArrowLeft size={17} /></button>
             <div className="viewer-title">
-              <strong>{viewer.lesson.title}</strong>
-              <span>{labelForLanguage(viewer.lesson.languages?.name ?? profile.learning_language)} · aula preparada pela Davi</span>
+              <strong>{activeLesson?.title}</strong>
+              <span>{labelForLanguage(activeLesson?.languages?.name ?? profile.learning_language)} · aula preparada pela Davi</span>
             </div>
             <span className="davi-ready"><Sparkles size={13} /> Lida pela Davi</span>
           </div>
@@ -125,7 +175,7 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
                 <div className="davi-row">
                   <div className="davi-ready-avatar"><img src={daviImage} alt="Davi" /></div>
                   <div className="reading-bubble">
-                    Terminei de ler <strong>“{viewer.lesson.title}”</strong> e separei os pontos principais para você. Vamos estudar juntos!
+                    Terminei de ler <strong>“{viewer.lesson.title}”</strong> e separei os pontos principais para você. Ao voltar, a aula fica marcada como concluída!
                   </div>
                 </div>
                 {viewer.pdfUrl ? (
@@ -142,11 +192,18 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
             )}
           </div>
         </section>
-      ) : quiz ? (
+      ) : quiz && activePendingQuiz ? (
         <TopicQuiz quiz={quiz} onChange={setQuiz} onFinish={(rating) => void finishQuiz(rating)} />
       ) : (
         <>
           {quizFeedback && <div className="quiz-feedback"><Sparkles size={14} /> {quizFeedback}</div>}
+          {pendingQuiz && !activePendingQuiz && (
+            <button className="pending-quiz-banner" onClick={() => void openPendingQuiz(pendingQuiz)}>
+              <Sparkles size={16} />
+              <span><strong>Quiz obrigatório da Davi</strong><small>Responda para liberar a próxima aula.</small></span>
+              <ArrowRight size={17} />
+            </button>
+          )}
           <section className="lesson-grid">
             {isLoading && <div className="lessons-note">Carregando suas aulas...</div>}
             {!isLoading && loadError && <div className="lessons-note error">Não foi possível carregar as aulas agora. Tente novamente.</div>}
@@ -157,26 +214,28 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
                 <small>Assim que uma aula nova for preparada, ela aparece aqui.</small>
               </div>
             )}
-            {!isLoading && !loadError && lessons.map((lesson, index) => (
-              <article className="lesson-card" key={lesson.id}>
-                <div className="lesson-card-icon"><FileText size={19} /></div>
-                <h3>{lesson.title}</h3>
-                <small>Adicionada em {new Date(lesson.created_at).toLocaleDateString('pt-BR')}</small>
-                <button className="study-button" onClick={() => void openLesson(lesson)}>Estudar com a Davi <ArrowRight size={15} /></button>
-                {index + 1 === quizIndex && !quiz && lessons.length > quizIndex && (
-                  <button className="quiz-slot" onClick={() => void launchQuiz()}>
-                    <Sparkles size={15} /> Quiz da Davi
-                    <small>Pratique o que você estudou</small>
+            {!isLoading && !loadError && lessons.map((lesson, index) => {
+              const done = completedIds.has(lesson.id);
+              const locked = isLessonLocked(index);
+              return (
+                <article className={'lesson-card' + (locked ? ' locked' : '')} key={lesson.id}>
+                  <div className="lesson-card-top">
+                    <div className="lesson-card-icon"><FileText size={19} /></div>
+                    {done && <span className="lesson-done-check">Concluída</span>}
+                    {locked && <span className="lesson-lock"><Lock size={12} /></span>}
+                  </div>
+                  <h3>{lesson.title}</h3>
+                  <small>Adicionada em {new Date(lesson.created_at).toLocaleDateString('pt-BR')}</small>
+                  <button
+                    className="study-button"
+                    disabled={locked}
+                    onClick={() => void openLesson(lesson)}
+                  >
+                    {done ? 'Revisar aula' : 'Estudar com a Davi'} <ArrowRight size={15} />
                   </button>
-                )}
-              </article>
-            ))}
-            {!isLoading && !loadError && lessons.length > 0 && lessons.length <= quizIndex && (
-              <button className="quiz-slot" onClick={() => void launchQuiz()}>
-                <Sparkles size={15} /> Quiz da Davi
-                <small>Pratique o que você estudou</small>
-              </button>
-            )}
+                </article>
+              );
+            })}
           </section>
         </>
       )}

@@ -9,9 +9,10 @@ import {
   type QuizCard, type TopicProgressRow,
 } from '@/lib/daviEngine';
 import {
-  completeLesson, createPendingQuiz, loadCompletedLessonIds, loadPendingQuiz, resolvePendingQuiz,
-  type LessonRow, type PendingQuizRow,
+  completeLesson, loadCompletedLessonIds,
+  type LessonRow,
 } from '@/lib/lessonProgress';
+import { loadOpenDoubtQuizzes, resolveDoubtQuiz, type StoredDoubtQuiz } from '@/lib/doubtQuizzes';
 import TopicQuiz from '@/components/TopicQuiz';
 
 type ViewerState = { lesson: LessonRow; stage: 'reading' | 'ready'; pdfUrl: string | null };
@@ -25,9 +26,9 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
   const [loadError, setLoadError] = useState(false);
   const [viewer, setViewer] = useState<ViewerState | null>(null);
   const [quiz, setQuiz] = useState<QuizCard | null>(null);
-  const [activePendingQuiz, setActivePendingQuiz] = useState<PendingQuizRow | null>(null);
+  const [activeDoubtQuiz, setActiveDoubtQuiz] = useState<StoredDoubtQuiz | null>(null);
+  const [doubtQuizzes, setDoubtQuizzes] = useState<StoredDoubtQuiz[]>([]);
   const [completedIds, setCompletedIds] = useState<Set<string>>(new Set());
-  const [pendingQuiz, setPendingQuiz] = useState<PendingQuizRow | null>(null);
   const [quizFeedback, setQuizFeedback] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
 
@@ -45,7 +46,7 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
     if (error) { setLoadError(true); setIsLoading(false); return; }
     setLessons((data ?? []) as unknown as LessonRow[]);
     setCompletedIds(await loadCompletedLessonIds(profile.id));
-    setPendingQuiz(await loadPendingQuiz(profile.id));
+    setDoubtQuizzes(await loadOpenDoubtQuizzes(profile.id));
     setIsLoading(false);
   }, [profile.id, profile.learning_language]);
 
@@ -56,20 +57,11 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
 
   const nextLessonIndex = lessons.findIndex((lesson) => !completedIds.has(lesson.id));
   const firstUnfinished = nextLessonIndex === -1 ? lessons.length : nextLessonIndex;
+  const nextDoubtQuiz = doubtQuizzes[0] ?? null;
 
   const isLessonLocked = (index: number) => {
-    if (pendingQuiz) return true;
+    if (nextDoubtQuiz) return true;
     return index > firstUnfinished;
-  };
-
-  const pickRandomTopic = async (): Promise<TopicId | null> => {
-    if (!language || availableTopics.length === 0) return null;
-    const progress: Map<TopicId, TopicProgressRow> = await loadTopicProgress(profile.id);
-    const dueHard = availableTopics.filter((id) => progress.get(id)?.difficulty === 'hard');
-    const dueOk = availableTopics.filter((id) => (progress.get(id)?.quizzes_until_due ?? 0) <= 0);
-    const pool = dueHard.length > 0 ? dueHard : dueOk.length > 0 ? dueOk : availableTopics.filter((id) => progress.get(id)?.difficulty === 'easy');
-    if (pool.length === 0) return null;
-    return pool[Math.floor(Math.random() * pool.length)];
   };
 
   const openLesson = async (lesson: LessonRow) => {
@@ -93,32 +85,27 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
     const finished = viewer;
     setViewer(null);
     if (!finished) return;
-    const alreadyDone = completedIds.has(finished.lesson.id);
-    if (!alreadyDone) {
+    if (!completedIds.has(finished.lesson.id)) {
       await completeLesson(profile.id, finished.lesson.id);
       setCompletedIds((current) => new Set(current).add(finished.lesson.id));
-      if (!pendingQuiz && Math.random() < QUIZ_CHANCE) {
-        const topic = await pickRandomTopic();
-        if (topic) {
-          await createPendingQuiz(profile.id, topic, finished.lesson.id);
-          const created = await loadPendingQuiz(profile.id);
-          if (created) {
-            setPendingQuiz(created);
-            setActivePendingQuiz(created);
-            if (language) setQuiz(startQuiz(created.topic_id as TopicId, language));
-            return;
-          }
-        }
-      }
     }
     await refreshState();
   };
 
-  const openPendingQuiz = async (row: PendingQuizRow) => {
-    if (!language) return;
-    setActivePendingQuiz(row);
+  const openDoubtQuiz = (row: StoredDoubtQuiz) => {
+    setActiveDoubtQuiz(row);
     setQuizFeedback(null);
-    setQuiz(startQuiz(row.topic_id as TopicId, language));
+    setQuiz({
+      id: Date.now(),
+      topicId: 'doubt',
+      topicTitle: row.topic_title,
+      questions: row.questions.map((question) => ({ prompt: question.prompt, options: question.options, answerIndex: question.answerIndex, hint: question.hint })),
+      currentIndex: 0,
+      selected: null,
+      answered: false,
+      correctCount: 0,
+      finished: false,
+    });
   };
 
   const finishQuiz = async (rating: Difficulty) => {
@@ -131,9 +118,9 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
     };
     setQuizFeedback(`Você acertou ${quiz.correctCount} de ${quiz.questions.length}. ${feedback[rating]}`);
     setQuiz(null);
-    if (activePendingQuiz) {
-      await resolvePendingQuiz(activePendingQuiz.id);
-      setActivePendingQuiz(null);
+    if (activeDoubtQuiz) {
+      await resolveDoubtQuiz(activeDoubtQuiz.id);
+      setActiveDoubtQuiz(null);
     }
     void decrementDueCounters(profile.id);
     await refreshState();
@@ -192,15 +179,15 @@ export default function LessonsTab({ profile }: { profile: Profile }) {
             )}
           </div>
         </section>
-      ) : quiz && activePendingQuiz ? (
+      ) : quiz && activeDoubtQuiz ? (
         <TopicQuiz quiz={quiz} onChange={setQuiz} onFinish={(rating) => void finishQuiz(rating)} />
       ) : (
         <>
           {quizFeedback && <div className="quiz-feedback"><Sparkles size={14} /> {quizFeedback}</div>}
-          {pendingQuiz && !activePendingQuiz && (
-            <button className="pending-quiz-banner" onClick={() => void openPendingQuiz(pendingQuiz)}>
+          {nextDoubtQuiz && !activeDoubtQuiz && (
+            <button className="pending-quiz-banner" onClick={() => openDoubtQuiz(nextDoubtQuiz)}>
               <Sparkles size={16} />
-              <span><strong>Quiz obrigatório da Davi</strong><small>Responda para liberar a próxima aula.</small></span>
+              <span><strong>Quiz da sua dúvida: {nextDoubtQuiz.topic_title}</strong><small>“{nextDoubtQuiz.doubt}” — responda para liberar a próxima aula.</small></span>
               <ArrowRight size={17} />
             </button>
           )}

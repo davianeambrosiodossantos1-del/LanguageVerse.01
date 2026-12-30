@@ -5,6 +5,7 @@ import { supabase } from '@/lib/supabase';
 import { labelForLanguage, type Profile } from '@/lib/types';
 import { askDavi, type ChatTurn } from '@/lib/daviAi';
 import { loadChatHistory, saveChatMessage, toChatMessages, type ChatMessage } from '@/lib/daviEngine';
+import { saveDoubtQuiz } from '@/lib/doubtQuizzes';
 
 export default function DaviTab({ profile }: { profile: Profile }) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -49,12 +50,20 @@ export default function DaviTab({ profile }: { profile: Profile }) {
       .map((message) => ({ role: message.sender, text: message.text }));
     let reply: string;
     try {
-      reply = await askDavi({
+      const result = await askDavi({
         history: historyForAi,
         displayName: profile.display_name,
         targetLanguage: language,
         nativeLanguage: labelForLanguage(profile.native_language) || 'português',
       });
+      reply = result.reply ?? 'Tive um probleminha para responder agora. Pode tentar de novo em instantes?';
+
+      if (result.quiz) {
+        const saved = await saveDoubtQuiz(profile.id, result.quiz);
+        if (saved) {
+          reply += `\n\nCriei um quiz sobre a sua dúvida para você fixar o conteúdo. Ele vai aparecer entre as aulas — resolva quando quiser revisar!`;
+        }
+      }
     } catch {
       reply = 'Tive um probleminha para responder agora. Pode tentar de novo em instantes?';
     }

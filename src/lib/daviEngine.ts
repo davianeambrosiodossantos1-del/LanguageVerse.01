@@ -10,7 +10,7 @@ export type ChatMessage = { id: string; sender: 'davi' | 'user'; text: string };
 export type TopicProgressRow = { topic_id: string; difficulty: Difficulty; quizzes_until_due: number; times_studied: number };
 export type QuizCard = {
   id: number;
-  topicId: TopicId;
+  topicId: TopicId | 'doubt';
   topicTitle: string;
   questions: QuizQuestion[];
   currentIndex: number;
@@ -159,9 +159,10 @@ export async function saveQuizResultAndProgress(params: {
     total_count: quiz.questions.length,
   });
   const existing = await loadTopicProgress(userId);
-  const current = existing.get(quiz.topicId);
+  const current = quiz.topicId === 'doubt' ? undefined : existing.get(quiz.topicId);
   const timesStudied = (current?.times_studied ?? 0) + 1;
   const difficulty = rating;
+  if (quiz.topicId === 'doubt') return;
   const { error } = await supabase.from('topic_progress').upsert({
     user_id: userId,
     topic_id: quiz.topicId,
